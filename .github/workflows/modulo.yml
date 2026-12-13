@@ -1,0 +1,87 @@
+name: modulo
+on: [push, workflow_dispatch]
+
+jobs:
+  montar:
+    runs-on: ubuntu-latest
+    container: ghcr.io/ylarod/ddk:android16-6.12-20260828
+    steps:
+      - name: Montar o modulo
+        run: |
+          mkdir -p src out
+
+          cat > src/g99_diag.c <<'FIM'
+          // SPDX-License-Identifier: GPL-2.0
+          /* Somente leitura: nao altera nada no aparelho. */
+          #include <linux/module.h>
+          #include <linux/io.h>
+          #include <linux/cpufreq.h>
+
+          static void mostrar(const char *nome, phys_addr_t base, unsigned int cpu)
+          {
+              struct cpufreq_policy *p;
+              void __iomem *lut = ioremap(base, 4);
+
+              if (lut) {
+                  u32 v = readl_relaxed(lut);
+
+                  pr_info("g99diag: %s LUT %u MHz\n", nome, v & 0xfff);
+                  iounmap(lut);
+              }
+
+              p = cpufreq_cpu_get(cpu);
+              if (p) {
+                  pr_info("g99diag: %s max %u kHz\n", nome, p->max);
+                  cpufreq_cpu_put(p);
+              }
+          }
+
+          static int __init g99_diag_init(void)
+          {
+              mostrar("little", 0x11bc10, 0);
+              mostrar("big", 0x11bd30, 6);
+              return 0;
+          }
+
+          static void __exit g99_diag_exit(void)
+          {
+          }
+
+          module_init(g99_diag_init);
+          module_exit(g99_diag_exit);
+          MODULE_LICENSE("GPL");
+          FIM
+
+          cat > out/module.prop <<'FIM'
+          id=g99_diag
+          name=Teste G99 (nao instala nada)
+          version=v1
+          versionCode=1
+          author=Claude
+          description=Le as frequencias da CPU, sem alterar nada.
+          FIM
+
+          cat > out/customize.sh <<'FIM'
+          ui_print "- Teste somente leitura"
+          ERRO=$(/system/bin/insmod "$MODPATH/g99_diag.ko" 2>&1)
+          if [ $? -eq 0 ]; then
+            /system/bin/dmesg | grep g99diag | tail -n 4 | while IFS= read -r linha; do
+              ui_print "$linha"
+            done
+            /system/bin/rmmod g99_diag
+          else
+            ui_print "- Nao carregou: $ERRO"
+          fi
+          abort "Fim do teste. A falha e esperada: nada foi instalado."
+          FIM
+
+          echo "obj-m += g99_diag.o" > src/Makefile
+          CLANG=$(echo /opt/ddk/clang/clang-r*/bin)
+          export PATH="$CLANG:$PATH"
+          make -C /opt/ddk/kdir/android16-6.12 M="$PWD/src" ARCH=arm64 LLVM=1 modules
+          cp src/g99_diag.ko out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g99_diag
+          path: out/
