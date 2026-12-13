@@ -1,0 +1,293 @@
+name: oc
+on: [push, workflow_dispatch]
+
+jobs:
+  montar:
+    runs-on: ubuntu-latest
+    container: ghcr.io/ylarod/ddk:android16-6.12-20260828
+    steps:
+      - name: Montar o teste de overclock
+        run: |
+          mkdir -p src out
+
+          cat > src/g99_oc.c <<'FIM'
+          // SPDX-License-Identifier: GPL-2.0
+          /* Teste de +100 MHz no MT6789. Tudo e desfeito no rmmod. */
+          #include <linux/module.h>
+          #include <linux/io.h>
+          #include <linux/cpufreq.h>
+          #include <linux/pm_qos.h>
+          #include <linux/kprobes.h>
+
+          #define MAX_REQS 48
+
+          struct grupo {
+              const char *nome;
+              unsigned int cpu;
+              phys_addr_t base;
+              s32 fabrica, oc;
+              struct cpufreq_policy *pol;
+              struct cpufreq_frequency_table *topo;
+              void __iomem *lut;
+              u32 lut_antes;
+              bool aplicado;
+              struct freq_qos_request *reqs[MAX_REQS];
+              int n;
+          };
+
+          static struct grupo g[2] = {
+              { .nome = "little", .cpu = 0, .base = 0x11bc10,
+                .fabrica = 2000000, .oc = 2100000 },
+              { .nome = "big", .cpu = 6, .base = 0x11bd30,
+                .fabrica = 2200000, .oc = 2300000 },
+          };
+
+          static atomic_t interceptados = ATOMIC_INIT(0);
+
+          /* So troca quem pede o maximo de fabrica. Limite de calor passa. */
+          static int antes_qos(struct kprobe *p, struct pt_regs *regs)
+          {
+              struct freq_qos_request *req = (void *)regs->regs[0];
+              int i;
+
+              if (IS_ERR_OR_NULL(req))
+                  return 0;
+              for (i = 0; i < 2; i++) {
+                  if (req->qos == &g[i].pol->constraints &&
+                      req->type == FREQ_QOS_MAX &&
+                      (s32)regs->regs[1] == g[i].fabrica) {
+                      regs->regs[1] = g[i].oc;
+                      atomic_inc(&interceptados);
+                  }
+              }
+              return 0;
+          }
+
+          static struct kprobe kp = {
+              .symbol_name = "freq_qos_update_request",
+              .pre_handler = antes_qos,
+          };
+
+          static void coletar(struct grupo *c)
+          {
+              struct list_head *head = &c->pol->constraints.max_freq.list.node_list;
+              int passada, voltas, i;
+
+              for (passada = 0; passada < 3; passada++) {
+                  struct list_head *pos = READ_ONCE(head->next);
+
+                  for (voltas = 0; pos != head && voltas < 128; voltas++) {
+                      struct freq_qos_request *req =
+                          list_entry(pos, struct freq_qos_request, pnode.node_list);
+                      struct list_head *prox = READ_ONCE(pos->next);
+
+                      if (req->qos == &c->pol->constraints &&
+                          req->type == FREQ_QOS_MAX) {
+                          for (i = 0; i < c->n; i++)
+                              if (c->reqs[i] == req)
+                                  break;
+                          if (i == c->n && c->n < MAX_REQS)
+                              c->reqs[c->n++] = req;
+                      }
+                      if (prox == pos)
+                          break;
+                      pos = prox;
+                  }
+              }
+          }
+
+          static void trocar(struct grupo *c, s32 de, s32 para)
+          {
+              int i;
+
+              for (i = 0; i < c->n; i++)
+                  if (READ_ONCE(c->reqs[i]->pnode.prio) == de)
+                      freq_qos_update_request(c->reqs[i], para);
+          }
+
+          static void atualizar(struct grupo *c, s32 teto)
+          {
+              s32 pedido = READ_ONCE(c->pol->constraints.max_freq.target_value);
+
+              down_write(&c->pol->rwsem);
+              c->pol->max = min_t(s32, pedido, teto);
+              up_write(&c->pol->rwsem);
+              cpufreq_update_policy(c->cpu);
+          }
+
+          static int preparar(struct grupo *c)
+          {
+              struct cpufreq_frequency_table *pos;
+
+              c->pol = cpufreq_cpu_get(c->cpu);
+              if (!c->pol || !c->pol->freq_table ||
+                  c->pol->cpuinfo.max_freq != c->fabrica)
+                  return -EINVAL;
+              cpufreq_for_each_valid_entry(pos, c->pol->freq_table) {
+                  if (pos->frequency == c->fabrica)
+                      c->topo = pos;
+              }
+              c->lut = ioremap(c->base, 4);
+              if (!c->topo || !c->lut)
+                  return -EINVAL;
+              c->lut_antes = readl_relaxed(c->lut);
+              if ((c->lut_antes & 0xfff) != c->fabrica / 1000)
+                  return -EINVAL;
+              return 0;
+          }
+
+          static int aplicar(struct grupo *c)
+          {
+              u32 novo = (c->lut_antes & ~0xfffU) | (c->oc / 1000);
+
+              coletar(c);
+              down_write(&c->pol->rwsem);
+              writel_relaxed(novo, c->lut);
+              c->topo->frequency = c->oc;
+              c->pol->cpuinfo.max_freq = c->oc;
+              up_write(&c->pol->rwsem);
+              c->aplicado = true;
+              if (readl_relaxed(c->lut) != novo)
+                  return -EIO;
+              trocar(c, c->fabrica, c->oc);
+              atualizar(c, c->oc);
+              pr_info("g99oc: %s %d pedidos, max %u\n",
+                      c->nome, c->n, c->pol->max);
+              return 0;
+          }
+
+          static void desfazer(struct grupo *c)
+          {
+              if (!c->aplicado)
+                  return;
+              trocar(c, c->oc, c->fabrica);
+              down_write(&c->pol->rwsem);
+              writel_relaxed(c->lut_antes, c->lut);
+              c->topo->frequency = c->fabrica;
+              c->pol->cpuinfo.max_freq = c->fabrica;
+              up_write(&c->pol->rwsem);
+              atualizar(c, c->fabrica);
+              c->aplicado = false;
+          }
+
+          static void liberar(void)
+          {
+              int i;
+
+              for (i = 0; i < 2; i++) {
+                  if (g[i].lut)
+                      iounmap(g[i].lut);
+                  if (g[i].pol)
+                      cpufreq_cpu_put(g[i].pol);
+              }
+          }
+
+          static int __init g99_oc_init(void)
+          {
+              int i, ret;
+
+              for (i = 0; i < 2; i++) {
+                  ret = preparar(&g[i]);
+                  if (ret) {
+                      pr_err("g99oc: %s inesperado, nada alterado\n", g[i].nome);
+                      goto fim;
+                  }
+              }
+              ret = register_kprobe(&kp);
+              if (ret) {
+                  pr_err("g99oc: kprobe falhou %d\n", ret);
+                  goto fim;
+              }
+              for (i = 0; i < 2; i++) {
+                  ret = aplicar(&g[i]);
+                  if (ret)
+                      goto reverter;
+              }
+              return 0;
+
+          reverter:
+              unregister_kprobe(&kp);
+              desfazer(&g[0]);
+              desfazer(&g[1]);
+          fim:
+              liberar();
+              return ret;
+          }
+
+          static void __exit g99_oc_exit(void)
+          {
+              unregister_kprobe(&kp);
+              desfazer(&g[0]);
+              desfazer(&g[1]);
+              pr_info("g99oc: removido, %d interceptados\n",
+                      atomic_read(&interceptados));
+              liberar();
+          }
+
+          module_init(g99_oc_init);
+          module_exit(g99_oc_exit);
+          MODULE_LICENSE("GPL");
+          FIM
+
+          cat > out/module.prop <<'FIM'
+          id=g99_oc_teste
+          name=Teste overclock +100 MHz (nao instala)
+          version=v1
+          versionCode=1
+          author=Claude
+          description=Aplica, mede e desfaz.
+          FIM
+
+          cat > out/customize.sh <<'FIM'
+          P0=/sys/devices/system/cpu/cpufreq/policy0
+          P6=/sys/devices/system/cpu/cpufreq/policy6
+          medir() {
+            R=$(/system/bin/simpleperf stat -e cpu-cycles,task-clock /system/bin/taskset "$1" /system/bin/sh -c 'i=0; while [ $i -lt 600000 ]; do i=$((i+1)); done' 2>&1 | grep cpu-cycles)
+            echo "${R:-sem medicao}"
+          }
+          maximos() {
+            ui_print "max big $(cat $P6/scaling_max_freq) little $(cat $P0/scaling_max_freq)"
+          }
+          G0=$(cat $P0/scaling_governor)
+          G6=$(cat $P6/scaling_governor)
+          echo performance > $P0/scaling_governor
+          echo performance > $P6/scaling_governor
+
+          ui_print "== ANTES =="
+          maximos
+          ui_print "big: $(medir 40)"
+          ui_print "little: $(medir 1)"
+
+          ERRO=$(/system/bin/insmod "$MODPATH/g99_oc.ko" 2>&1)
+          if [ $? -eq 0 ]; then
+            sleep 2
+            ui_print "== COM OVERCLOCK =="
+            maximos
+            ui_print "big: $(medir 40)"
+            ui_print "little: $(medir 1)"
+            /system/bin/rmmod g99_oc
+            sleep 1
+            ui_print "== DESFEITO =="
+            maximos
+          else
+            ui_print "Nao carregou: $ERRO"
+          fi
+          /system/bin/dmesg | grep g99oc | tail -n 4 | while IFS= read -r linha; do
+            ui_print "$linha"
+          done
+
+          echo "$G0" > $P0/scaling_governor
+          echo "$G6" > $P6/scaling_governor
+          abort "Fim do teste. A falha e esperada: nada foi instalado."
+          FIM
+
+          echo "obj-m += g99_oc.o" > src/Makefile
+          CLANG=$(echo /opt/ddk/clang/clang-r*/bin)
+          export PATH="$CLANG:$PATH"
+          make -C /opt/ddk/kdir/android16-6.12 M="$PWD/src" ARCH=arm64 LLVM=1 modules
+          cp src/g99_oc.ko out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g99_oc_teste
+          path: out/
