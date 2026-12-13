@@ -1,0 +1,90 @@
+name: niveis
+on: [push, workflow_dispatch]
+
+jobs:
+  montar:
+    runs-on: ubuntu-latest
+    container: ghcr.io/ylarod/ddk:android16-6.12-20260828
+    steps:
+      - uses: actions/checkout@v4
+      - name: Montar modulo com niveis
+        run: |
+          mkdir -p src out
+          sed -n "/cat > src\/g99_oc.c <<'FIM'/,/^ *FIM$/p" .github/workflows/oc.yml | sed '1d;$d;s/^ \{0,10\}//' > src/g99_oc.c
+          sed -i '/^static atomic_t interceptados/i module_param_named(little, g[0].oc, int, 0444);\nmodule_param_named(big, g[1].oc, int, 0444);' src/g99_oc.c
+          grep -q module_param_named src/g99_oc.c
+
+          cat > out/module.prop <<'FIM'
+          id=g99_oc
+          name=G99 Overclock (2,4 e 2,5 GHz)
+          version=v2
+          versionCode=2
+          author=Claude
+          description=Acao alterna 2,4 - 2,5 - desligado. Nao liga no boot.
+          FIM
+
+          cat > out/action.sh <<'FIM'
+          MODDIR=${0%/*}
+          P0=/sys/devices/system/cpu/cpufreq/policy0
+          P6=/sys/devices/system/cpu/cpufreq/policy6
+          medir() {
+            R=$(/system/bin/simpleperf stat -e cpu-cycles,task-clock /system/bin/taskset "$1" /system/bin/sh -c 'i=0; while [ $i -lt 600000 ]; do i=$((i+1)); done' 2>&1 | grep cpu-cycles)
+            R=${R##*# }
+            echo "${R:-sem medicao}"
+          }
+          trocar_frequencia() {
+            for P in $P0 $P6; do echo 1500000 > $P/scaling_max_freq; done
+            sleep 1
+            medir 40 > /dev/null
+            medir 1 > /dev/null
+            for P in $P0 $P6; do cat $P/cpuinfo_max_freq > $P/scaling_max_freq; done
+            sleep 1
+          }
+
+          G0=$(cat $P0/scaling_governor)
+          G6=$(cat $P6/scaling_governor)
+          echo performance > $P0/scaling_governor
+          echo performance > $P6/scaling_governor
+
+          ATUAL=$(cat /sys/module/g99_oc/parameters/big 2>/dev/null)
+          if [ -n "$ATUAL" ]; then
+            /system/bin/rmmod g99_oc || ATUAL=erro
+            trocar_frequencia
+          fi
+
+          case "$ATUAL" in
+            "") L=2200000; B=2400000 ;;
+            2400000) L=2300000; B=2500000 ;;
+            *) L="" ;;
+          esac
+
+          if [ "$ATUAL" = erro ]; then
+            echo "Nao consegui desligar. Reinicie o celular."
+          elif [ -n "$L" ]; then
+            ERRO=$(/system/bin/insmod "$MODDIR/g99_oc.ko" little=$L big=$B 2>&1)
+            if [ $? -eq 0 ]; then
+              trocar_frequencia
+              echo "LIGADO: limite big $B little $L"
+            else
+              echo "Nao ligou: $ERRO"
+            fi
+          else
+            echo "DESLIGADO"
+          fi
+
+          echo "medido big:    $(medir 40)"
+          echo "medido little: $(medir 1)"
+          echo "$G0" > $P0/scaling_governor
+          echo "$G6" > $P6/scaling_governor
+          FIM
+
+          echo "obj-m += g99_oc.o" > src/Makefile
+          CLANG=$(echo /opt/ddk/clang/clang-r*/bin)
+          export PATH="$CLANG:$PATH"
+          make -C /opt/ddk/kdir/android16-6.12 M="$PWD/src" ARCH=arm64 LLVM=1 modules
+          cp src/g99_oc.ko out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g99_niveis
+          path: out/
