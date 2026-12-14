@@ -1,0 +1,137 @@
+name: gpu
+on: [push, workflow_dispatch]
+
+jobs:
+  montar:
+    runs-on: ubuntu-latest
+    container: ghcr.io/ylarod/ddk:android16-6.12-20260828
+    steps:
+      - name: Montar o teste da GPU
+        run: |
+          mkdir -p src out
+
+          cat > src/g99_gpu.c <<'FIM'
+          // SPDX-License-Identifier: GPL-2.0
+          /* Troca o topo da tabela da GPU. O rmmod desfaz. */
+          #include <linux/module.h>
+
+          struct gpufreq_opp_info {
+              unsigned int freq, volt, vsram;
+              int posdiv;
+              unsigned int margin, power;
+          };
+          enum gpufreq_target { TARGET_DEFAULT, TARGET_GPU, TARGET_STACK };
+
+          extern const struct gpufreq_opp_info *
+          gpufreq_get_working_table(enum gpufreq_target target);
+          extern int gpufreq_get_opp_num(enum gpufreq_target target);
+
+          static unsigned int khz = 1100000;
+          static unsigned int volt = 77500;
+          module_param(khz, uint, 0444);
+          module_param(volt, uint, 0444);
+
+          static struct gpufreq_opp_info *topo;
+          static struct gpufreq_opp_info antes;
+
+          static int __init g99_gpu_init(void)
+          {
+              const struct gpufreq_opp_info *t;
+              int n;
+
+              /* travas: no maximo 1200 MHz e 0,825 V */
+              if (khz < 1003000 || khz > 1200000 ||
+                  volt < 73750 || volt > 82500)
+                  return -EINVAL;
+
+              t = gpufreq_get_working_table(TARGET_GPU);
+              n = gpufreq_get_opp_num(TARGET_GPU);
+              if (!t || n != 38 || t[0].freq != 1003000 ||
+                  t[0].volt != 73750 || t[1].freq != 990000 ||
+                  t[37].freq != 390000) {
+                  pr_err("g99gpu: tabela inesperada, nada alterado\n");
+                  return -EINVAL;
+              }
+
+              topo = (struct gpufreq_opp_info *)&t[0];
+              antes = *topo;
+              topo->vsram = max(volt, antes.vsram);
+              topo->volt = volt;
+              smp_wmb();
+              topo->freq = khz;
+              pr_info("g99gpu: topo %u kHz, volt %u\n", khz, volt);
+              return 0;
+          }
+
+          static void __exit g99_gpu_exit(void)
+          {
+              topo->freq = antes.freq;
+              smp_wmb();
+              topo->volt = antes.volt;
+              topo->vsram = antes.vsram;
+              pr_info("g99gpu: tabela original de volta\n");
+          }
+
+          module_init(g99_gpu_init);
+          module_exit(g99_gpu_exit);
+          MODULE_LICENSE("GPL");
+          FIM
+
+          cat > out/module.prop <<'FIM'
+          id=g99_gpu_teste
+          name=Teste GPU 1100 MHz (nao instala)
+          version=v1
+          versionCode=1
+          author=Claude
+          description=Aplica, confere e desfaz.
+          FIM
+
+          cat > out/customize.sh <<'FIM'
+          G=/proc/gpufreqv2
+          travar() {
+            echo "$1" > $G/fix_target_opp_index
+            sleep 1
+          }
+          estado() {
+            grep -E "GPU-OPP|GPU-REALOPP" $G/gpufreq_status | while IFS= read -r l; do
+              ui_print "${l#*\]}"
+            done
+          }
+
+          ui_print "== ANTES =="
+          travar 0
+          estado
+          travar 5
+          ERRO=$(/system/bin/insmod "$MODPATH/g99_gpu.ko" 2>&1)
+          if [ $? -eq 0 ]; then
+            travar 0
+            ui_print "== COM 1100 =="
+            estado
+            sleep 10
+            ui_print "== 10 segundos depois =="
+            estado
+            travar 5
+            /system/bin/rmmod g99_gpu
+            travar 0
+            ui_print "== DESFEITO =="
+            estado
+          else
+            ui_print "Nao carregou: $ERRO"
+          fi
+          travar -1
+          /system/bin/dmesg | grep g99gpu | tail -n 3 | while IFS= read -r linha; do
+            ui_print "$linha"
+          done
+          abort "Fim do teste. A falha e esperada: nada foi instalado."
+          FIM
+
+          echo "obj-m += g99_gpu.o" > src/Makefile
+          CLANG=$(echo /opt/ddk/clang/clang-r*/bin)
+          export PATH="$CLANG:$PATH"
+          make -C /opt/ddk/kdir/android16-6.12 M="$PWD/src" ARCH=arm64 LLVM=1 KBUILD_MODPOST_WARN=1 modules
+          cp src/g99_gpu.ko out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g99_gpu_teste
+          path: out/
